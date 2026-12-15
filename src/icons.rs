@@ -42,7 +42,7 @@ macro_rules! icons {
 icons!(
     open, save_as, copy, undo, delete, rotate_left, rotate_right, prev, next, file_list, fit,
     zoom_in, zoom_out, actual_size, remove_bg, resize, crop, adjust, draw, edit, slideshow, exif,
-    about, eyedropper, play, pause, stop, settings,
+    about, eyedropper, play, pause, stop, settings, new_file, close_file, browse, folder_open, exit,
 );
 
 fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> IconPair {

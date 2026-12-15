@@ -20,10 +20,12 @@ use crate::icons::{IconPair, Icons};
 use crate::loader::{self, ExifInfo, Loader};
 use crate::settings::{self as cfg, AssocStatus, ASSOC_EXTS};
 
+mod files;
 mod tools;
+use files::{NewFileState, SaveDialog};
 use tools::{Mode, ModeKind};
 
-fn icon_img(t: &TextureHandle, size: f32) -> egui::Image<'static> {
+pub(crate) fn icon_img(t: &TextureHandle, size: f32) -> egui::Image<'static> {
     egui::Image::from_texture(egui::load::SizedTexture::new(t.id(), vec2(size, size)))
 }
 
@@ -74,10 +76,15 @@ struct Current {
     modified: bool,
     mtime: Option<SystemTime>,
     exif: Option<Arc<ExifInfo>>,
+    /// 開新檔案建立的圖片，還沒存成檔案
+    new_file: bool,
 }
 
 enum Action {
     Open,
+    NewFile,
+    CloseFile,
+    Browse,
     SaveAs,
     Copy,
     Undo,
@@ -168,6 +175,8 @@ pub struct App {
     settings: Option<SettingsState>,
     slideshow_ask: Option<u64>,
     slideshow: Option<Slideshow>,
+    new_file: Option<NewFileState>,
+    save_dialog: Option<SaveDialog>,
 
     main_rect: Option<Rect>,
     was_focused: bool,
@@ -203,6 +212,8 @@ impl App {
             settings: None,
             slideshow_ask: None,
             slideshow: None,
+            new_file: None,
+            save_dialog: None,
             main_rect: None,
             was_focused: true,
             frame_count: 0,
@@ -241,6 +252,10 @@ impl App {
     }
 
     fn rescan(&mut self) {
+        // 開新檔案還沒存檔，資料夾裡沒有這個檔案
+        if self.current.as_ref().is_some_and(|c| c.new_file) {
+            return;
+        }
         let Some(cur) = self.files.get(self.index).cloned() else {
             return;
         };
@@ -290,6 +305,7 @@ impl App {
             modified: false,
             mtime,
             exif: e.exif,
+            new_file: false,
         });
         self.want = None;
         self.view = if self.slideshow.is_some() {
@@ -477,68 +493,6 @@ impl App {
         }
     }
 
-    fn save_as(&mut self) {
-        let Some(cur) = &self.current else { return };
-        let stem = cur
-            .path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "image".into());
-        let cur_ext = match cur.format {
-            Some(ImageFormat::Jpeg) => "jpg",
-            Some(ImageFormat::Bmp) => "bmp",
-            Some(ImageFormat::Gif) => "gif",
-            Some(ImageFormat::Tiff) => "tif",
-            Some(ImageFormat::WebP) => "webp",
-            Some(ImageFormat::Ico) => "ico",
-            _ => "png",
-        };
-        // 有透明背景（例如去背後）時，預設改存 PNG，避免 JPG 失去透明
-        let cur_ext = if cur_ext == "jpg" && cur.image.color().has_alpha() {
-            "png"
-        } else {
-            cur_ext
-        };
-        let mut filters: Vec<(&str, &[&str])> = vec![
-            ("PNG (*.png)", &["png"]),
-            ("JPEG (*.jpg)", &["jpg", "jpeg"]),
-            ("BMP (*.bmp)", &["bmp"]),
-            ("GIF (*.gif)", &["gif"]),
-            ("TIFF (*.tif)", &["tif", "tiff"]),
-            ("WebP (*.webp)", &["webp"]),
-            ("ICO (*.ico)", &["ico"]),
-        ];
-        if let Some(pos) = filters.iter().position(|f| f.1.contains(&cur_ext)) {
-            let f = filters.remove(pos);
-            filters.insert(0, f);
-        }
-        let mut dlg = rfd::FileDialog::new()
-            .set_title(tr("另存新檔", "Save As"))
-            .set_file_name(format!("{stem}.{cur_ext}"));
-        if let Some(dir) = cur.path.parent() {
-            dlg = dlg.set_directory(dir);
-        }
-        for (name, exts) in &filters {
-            dlg = dlg.add_filter(*name, exts);
-        }
-        let Some(mut path) = dlg.save_file() else {
-            return;
-        };
-        if path.extension().is_none() {
-            path.set_extension(cur_ext);
-        }
-        match save_image(&cur.image, &path) {
-            Ok(()) => {
-                if let Some(c) = self.current.as_mut() {
-                    c.modified = false;
-                }
-                self.notify(t!("已儲存：{}", "Saved: {}", path.display()));
-                self.rescan();
-            }
-            Err(e) => error_box(&t!("儲存失敗：{}", "Save failed: {}", e)),
-        }
-    }
-
     fn copy(&mut self) {
         let Some(cur) = &self.current else { return };
         let rgba = cur.image.to_rgba8();
@@ -554,6 +508,10 @@ impl App {
     }
 
     fn delete(&mut self) {
+        if self.current.as_ref().is_some_and(|c| c.new_file) {
+            self.notify(tr("新圖片還沒存檔，不需要刪除", "The new image isn't saved yet; nothing to delete"));
+            return;
+        }
         let Some(path) = self.files.get(self.index).cloned() else {
             return;
         };
@@ -586,6 +544,44 @@ impl App {
                 }
             }
             Err(e) => error_box(&t!("刪除失敗：{}", "Delete failed: {}", e)),
+        }
+    }
+
+    /// 關閉檔案：回到沒有圖片的空白畫面（有未存檔的修改會先確認）
+    fn close_file(&mut self) {
+        if self.current.is_none() && self.files.is_empty() && self.want.is_none() {
+            return;
+        }
+        if !self.confirm_discard() {
+            return;
+        }
+        self.current = None;
+        self.want = None;
+        self.load_error = None;
+        self.files.clear();
+        self.index = 0;
+        self.cache.clear();
+        self.loader.request(&[]);
+        self.show_file_list = false;
+        self.show_exif = false;
+        self.offset = Vec2::ZERO;
+        self.notify(tr("已關閉檔案", "File closed"));
+    }
+
+    /// 瀏覽模式：關掉看圖視窗，改開縮圖瀏覽視窗
+    fn enter_browse(&mut self, ctx: &Context) {
+        if !self.confirm_discard() {
+            return;
+        }
+        let target = self
+            .current
+            .as_ref()
+            .filter(|c| !c.new_file && c.path.is_file())
+            .map(|c| c.path.clone())
+            .unwrap_or_else(|| self.current_dir());
+        match spawn_self(&["--browse".as_ref(), target.as_os_str()]) {
+            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(e) => error_box(&t!("無法開啟瀏覽模式：{}", "Cannot open browse mode: {}", e)),
         }
     }
 
@@ -665,6 +661,9 @@ impl App {
             Action::Prev => self.step(-1, self.slideshow.is_some()),
             Action::Next => self.step(1, self.slideshow.is_some()),
             Action::Open => self.open_dialog(),
+            Action::NewFile => self.open_new_file(ctx),
+            Action::CloseFile => self.close_file(),
+            Action::Browse => self.enter_browse(ctx),
             Action::SaveAs => self.save_as(),
             Action::Copy => self.copy(),
             Action::Undo => self.undo(ctx),
@@ -738,6 +737,9 @@ impl App {
             if i.consume_key(Modifiers::COMMAND, Key::Z) {
                 actions.push(Action::Undo);
             }
+            if !in_show && i.consume_key(Modifiers::COMMAND, Key::W) {
+                actions.push(Action::CloseFile);
+            }
             for ev in &i.events {
                 match ev {
                     Event::Copy => actions.push(Action::Copy),
@@ -775,10 +777,13 @@ impl App {
         let has = self.current.is_some();
         let has_files = !self.files.is_empty();
         let can_undo = self.current.as_ref().is_some_and(|c| !c.undo.is_empty());
+        // 開新檔案還沒存檔：沒有檔案可以刪除或用外部程式編輯
+        let on_disk = has_files && !self.current.as_ref().is_some_and(|c| c.new_file);
         let active = self.mode.as_ref().map(|m| m.kind());
         // 編輯中（右邊有設定區域）或有對話視窗時，其他按鈕不能按
-        let free = active.is_none() && self.slideshow_ask.is_none();
-        let tools_ok = has && self.slideshow_ask.is_none();
+        let dialogs = self.slideshow_ask.is_some() || self.new_file.is_some() || self.save_dialog.is_some();
+        let free = active.is_none() && !dialogs;
+        let tools_ok = has && !dialogs;
         let ic = &self.icons;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(3.0);
@@ -804,10 +809,13 @@ impl App {
                     };
                 let tool = |k: ModeKind| active == Some(k);
                 btn(ui, free, false, &ic.open, tr("開啟圖片", "Open image"), Action::Open);
-                btn(ui, free && has, false, &ic.save_as, tr("另存新檔（可選擇格式）", "Save as (choose format)"), Action::SaveAs);
+                btn(ui, free, false, &ic.new_file, tr("開新檔案（設定長、寬）", "New image (set width / height)"), Action::NewFile);
+                btn(ui, free && (has || has_files || self.load_error.is_some()), false, &ic.close_file, tr("關閉檔案 (Ctrl+W)", "Close file (Ctrl+W)"), Action::CloseFile);
+                btn(ui, free, false, &ic.browse, tr("瀏覽模式（目錄縮圖）", "Browse mode (folder thumbnails)"), Action::Browse);
+                btn(ui, free && has, false, &ic.save_as, tr("另存新檔（可選擇格式、品質）", "Save as (choose format, quality)"), Action::SaveAs);
                 btn(ui, free && has, false, &ic.copy, tr("複製到剪貼簿 (Ctrl+C)", "Copy to clipboard (Ctrl+C)"), Action::Copy);
                 btn(ui, free && can_undo, false, &ic.undo, tr("回上一動作 (Ctrl+Z)", "Undo (Ctrl+Z)"), Action::Undo);
-                btn(ui, free && has_files, false, &ic.delete, tr("刪除 (Del)", "Delete (Del)"), Action::Delete);
+                btn(ui, free && on_disk, false, &ic.delete, tr("刪除 (Del)", "Delete (Del)"), Action::Delete);
                 ui.separator();
                 btn(ui, free && has, false, &ic.rotate_left, tr("左轉 90 度 ( [ )", "Rotate left 90° ( [ )"), Action::RotateLeft);
                 btn(ui, free && has, false, &ic.rotate_right, tr("右轉 90 度 ( ] )", "Rotate right 90° ( ] )"), Action::RotateRight);
@@ -827,8 +835,8 @@ impl App {
                 btn(ui, tools_ok, tool(ModeKind::Resize), &ic.resize, tr("更改長寬大小（再點一次關閉）", "Resize (click again to close)"), Action::Resize);
                 btn(ui, tools_ok, tool(ModeKind::Crop), &ic.crop, tr("裁切（再點一次關閉）", "Crop (click again to close)"), Action::Crop);
                 btn(ui, tools_ok, tool(ModeKind::Adjust), &ic.adjust, tr("調整：亮度 / 對比 / 飽和（再點一次關閉）", "Adjust: brightness / contrast / saturation (click again to close)"), Action::Adjust);
-                btn(ui, tools_ok, tool(ModeKind::Draw), &ic.draw, tr("繪製：文字 / 直線（再點一次關閉）", "Draw: text / lines (click again to close)"), Action::Draw);
-                btn(ui, free && has_files, false, &ic.edit, tr("開啟編輯（預設編輯軟體，無則用小畫家）", "Open in editor (default editor, or Paint)"), Action::OpenEditor);
+                btn(ui, tools_ok, tool(ModeKind::Draw), &ic.draw, tr("繪製：文字 / 直線 / 長方形 / 圓形（再點一次關閉）", "Draw: text / line / rectangle / ellipse (click again to close)"), Action::Draw);
+                btn(ui, free && on_disk, false, &ic.edit, tr("開啟編輯（預設編輯軟體，無則用小畫家）", "Open in editor (default editor, or Paint)"), Action::OpenEditor);
                 ui.separator();
                 btn(ui, free && has, false, &ic.exif, tr("EXIF 資訊", "EXIF info"), Action::Exif);
                 btn(ui, true, false, &ic.settings, tr("設定：語言 / 圖片關聯性", "Settings: language / file associations"), Action::Settings);
@@ -1551,7 +1559,7 @@ impl App {
     // ───────────────────────────── 其他 ─────────────────────────────
 
     fn on_focus_regained(&mut self) {
-        if self.slideshow.is_some() || self.mode.is_some() {
+        if self.slideshow.is_some() || self.mode.is_some() || self.save_dialog.is_some() {
             return;
         }
         let reload = self
@@ -1623,13 +1631,21 @@ impl eframe::App for App {
             });
         }
 
-        let modal = self.slideshow_ask.is_some() || self.mode.is_some();
+        let modal = self.slideshow_ask.is_some()
+            || self.mode.is_some()
+            || self.new_file.is_some()
+            || self.save_dialog.is_some();
         // 有對話視窗時，點主視窗會把對話視窗帶到最前面
-        if self.slideshow_ask.is_some() && ctx.input(|i| i.pointer.any_pressed()) {
-            ctx.send_viewport_cmd_to(
-                ViewportId::from_hash_of("slideshow_ask"),
-                ViewportCommand::Focus,
-            );
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            for (open, id) in [
+                (self.slideshow_ask.is_some(), "slideshow_ask"),
+                (self.new_file.is_some(), "new_file"),
+                (self.save_dialog.is_some(), "save_opts"),
+            ] {
+                if open {
+                    ctx.send_viewport_cmd_to(ViewportId::from_hash_of(id), ViewportCommand::Focus);
+                }
+            }
         }
 
         let mut actions = Vec::new();
@@ -1653,6 +1669,8 @@ impl eframe::App for App {
         self.exif_dialog(ctx);
         self.about_dialog(ctx);
         self.settings_dialog(ctx);
+        self.new_file_dialog(ctx);
+        self.save_options_dialog(ctx);
         self.slideshow_tick(ctx);
         self.update_title(ctx);
     }
@@ -1676,7 +1694,7 @@ fn settings_id() -> ViewportId {
     ViewportId::from_hash_of("settings")
 }
 
-fn file_name(p: &Path) -> String {
+pub(crate) fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -1690,13 +1708,13 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-fn is_image(p: &Path) -> bool {
+pub(crate) fn is_image(p: &Path) -> bool {
     p.extension()
         .map(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
         .unwrap_or(false)
 }
 
-fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn scan_dir(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -1761,7 +1779,7 @@ fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= 1024.0 * 1024.0 * 1024.0 {
         format!("{:.2} GB", b / 1024.0 / 1024.0 / 1024.0)
@@ -1774,7 +1792,7 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn error_box(msg: &str) {
+pub(crate) fn error_box(msg: &str) {
     MessageDialog::new()
         .set_level(MessageLevel::Error)
         .set_title(APP_NAME)
@@ -1833,43 +1851,14 @@ fn remove_colors(src: &RgbaImage, colors: &[[u8; 3]], tolerance: f32) -> RgbaIma
     out
 }
 
-fn save_image(img: &DynamicImage, path: &Path) -> Result<(), String> {
-    use image::codecs::jpeg::JpegEncoder;
-    let fmt = ImageFormat::from_path(path)
-        .map_err(|_| tr("不支援的副檔名", "Unsupported file extension").to_string())?;
-    let is_float = matches!(
-        img,
-        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
-    );
-    match fmt {
-        ImageFormat::Jpeg => {
-            let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-            let mut w = std::io::BufWriter::new(file);
-            let enc = JpegEncoder::new_with_quality(&mut w, 92);
-            img.to_rgb8().write_with_encoder(enc).map_err(|e| e.to_string())
-        }
-        ImageFormat::Ico => {
-            let im = if img.width() > 256 || img.height() > 256 {
-                img.resize(256, 256, image::imageops::FilterType::Lanczos3)
-            } else {
-                img.clone()
-            };
-            im.to_rgba8()
-                .save_with_format(path, fmt)
-                .map_err(|e| e.to_string())
-        }
-        ImageFormat::Png | ImageFormat::Tiff if !is_float => {
-            img.save_with_format(path, fmt).map_err(|e| e.to_string())
-        }
-        _ => {
-            let r = if img.color().has_alpha() {
-                DynamicImage::ImageRgba8(img.to_rgba8()).save_with_format(path, fmt)
-            } else {
-                DynamicImage::ImageRgb8(img.to_rgb8()).save_with_format(path, fmt)
-            };
-            r.map_err(|e| e.to_string())
-        }
-    }
+/// 用同一個執行檔開新的程式（瀏覽模式 / 看圖模式互相切換）
+pub(crate) fn spawn_self(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

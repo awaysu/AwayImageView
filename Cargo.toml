@@ -1,6 +1,6 @@
 [package]
 name = "away_image_view"
-version = "1.0.10"
+version = "1.0.11"
 edition = "2021"
 description = "AwayImageView - 快速看圖程式"
 
@@ -23,6 +23,7 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

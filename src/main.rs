@@ -3,6 +3,7 @@
 #[macro_use]
 mod i18n;
 mod app;
+mod browser;
 mod fonts;
 mod settings;
 mod icons;
@@ -11,7 +12,11 @@ mod loader;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // AwayImageView.exe <圖片>：看圖；AwayImageView.exe --browse <資料夾或圖片>：瀏覽模式
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let browse = first.as_deref() == Some(std::ffi::OsStr::new("--browse"));
+    let initial = if browse { args.next() } else { first }.map(std::path::PathBuf::from);
     i18n::set_lang(settings::load_lang());
 
     let options = eframe::NativeOptions {
@@ -27,6 +32,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         app::APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial)))),
+        Box::new(move |cc| -> Result<Box<dyn eframe::App>, _> {
+            if browse {
+                Ok(Box::new(browser::Browser::new(cc, initial)))
+            } else {
+                Ok(Box::new(app::App::new(cc, initial)))
+            }
+        }),
     )
 }

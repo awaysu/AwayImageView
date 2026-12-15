@@ -140,6 +140,28 @@ enum Tool {
     Select,
     Text,
     Line,
+    Rect,
+    Ellipse,
+}
+
+impl Tool {
+    /// 拖曳產生的圖形種類（選取 / 文字不是）
+    fn figure(self) -> Option<Figure> {
+        match self {
+            Tool::Line => Some(Figure::Line),
+            Tool::Rect => Some(Figure::Rect),
+            Tool::Ellipse => Some(Figure::Ellipse),
+            _ => None,
+        }
+    }
+}
+
+/// 用線條畫的圖形：直線、空心長方形、空心圓（橢圓）
+#[derive(Clone, Copy, PartialEq)]
+enum Figure {
+    Line,
+    Rect,
+    Ellipse,
 }
 
 #[derive(Clone, PartialEq)]
@@ -151,7 +173,9 @@ enum Shape {
         font: usize,
         color: Color32,
     },
-    Line {
+    /// 直線：a、b 是兩個端點；長方形 / 圓：a、b 是外框的兩個對角
+    Stroke {
+        fig: Figure,
         a: Pos2,
         b: Pos2,
         width: f32,
@@ -709,15 +733,26 @@ impl App {
                             *size,
                             color.to_srgba_unmultiplied(),
                         ),
-                        Shape::Line { a, b, width, color } => {
-                            raster_line(&mut rgba, *a, *b, *width, color.to_srgba_unmultiplied())
+                        Shape::Stroke {
+                            fig,
+                            a,
+                            b,
+                            width,
+                            color,
+                        } => {
+                            let c = color.to_srgba_unmultiplied();
+                            match fig {
+                                Figure::Line => raster_line(&mut rgba, *a, *b, *width, c),
+                                Figure::Rect => raster_rect(&mut rgba, *a, *b, *width, c),
+                                Figure::Ellipse => raster_ellipse(&mut rgba, *a, *b, *width, c),
+                            }
                         }
                     }
                 }
                 self.modify(ctx, move |_| DynamicImage::ImageRgba8(rgba));
                 self.notify(tr(
-                    "已將文字與直線畫到圖片上（尚未存檔，可 Ctrl+Z 復原）",
-                    "Text and lines drawn onto the image (not saved yet; Ctrl+Z to undo)",
+                    "已將繪製的物件畫到圖片上（尚未存檔，可 Ctrl+Z 復原）",
+                    "Objects drawn onto the image (not saved yet; Ctrl+Z to undo)",
                 ));
             }
         }
@@ -1435,7 +1470,11 @@ fn shape_label(i: usize, o: &Shape) -> String {
             let first: String = text.lines().next().unwrap_or("").chars().take(14).collect();
             t!("{}. 文字「{}」", "{}. Text \"{}\"", i + 1, first)
         }
-        Shape::Line { .. } => t!("{}. 直線", "{}. Line", i + 1),
+        Shape::Stroke { fig, .. } => match fig {
+            Figure::Line => t!("{}. 直線", "{}. Line", i + 1),
+            Figure::Rect => t!("{}. 長方形", "{}. Rectangle", i + 1),
+            Figure::Ellipse => t!("{}. 圓形", "{}. Ellipse", i + 1),
+        },
     }
 }
 
@@ -1454,14 +1493,17 @@ fn draw_panel_ui(ui: &mut egui::Ui, st: &mut DrawState, fonts: &[DrawFont], icon
     ui.label(RichText::new(tr("工具", "Tools")).size(15.0).strong());
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             for (t, label) in [
                 (Tool::Select, tr("選取", "Select")),
                 (Tool::Text, tr("文字", "Text")),
                 (Tool::Line, tr("直線", "Line")),
+                (Tool::Rect, tr("長方形", "Rect")),
+                (Tool::Ellipse, tr("圓形", "Ellipse")),
             ] {
                 if ui
                     .add_sized(
-                        [92.0, 34.0],
+                        [57.0, 34.0],
                         egui::SelectableLabel::new(st.tool == t, RichText::new(label).size(15.0)),
                     )
                     .clicked()
@@ -1585,19 +1627,35 @@ fn draw_panel_ui(ui: &mut egui::Ui, st: &mut DrawState, fonts: &[DrawFont], icon
                 );
             }
         }
-        Some(Shape::Line { width, color, .. }) => {
-            section(ui, tr("選取的直線", "Selected line"));
+        Some(Shape::Stroke {
+            fig, width, color, ..
+        }) => {
+            section(
+                ui,
+                match fig {
+                    Figure::Line => tr("選取的直線", "Selected line"),
+                    Figure::Rect => tr("選取的長方形", "Selected rectangle"),
+                    Figure::Ellipse => tr("選取的圓形", "Selected ellipse"),
+                },
+            );
             line_props(ui, "sel_line", width, color);
             *line_width = *width;
             *line_color = *color;
         }
         None => {
-            if *tool != Tool::Line {
+            if matches!(*tool, Tool::Select | Tool::Text) {
                 section(ui, tr("新文字的設定", "New text settings"));
                 text_props(ui, "def_text", text_size, font, text_color, fonts);
             }
             if *tool != Tool::Text {
-                section(ui, tr("新直線的設定", "New line settings"));
+                section(
+                    ui,
+                    match tool.figure() {
+                        Some(Figure::Rect) => tr("新長方形的設定", "New rectangle settings"),
+                        Some(Figure::Ellipse) => tr("新圓形的設定", "New ellipse settings"),
+                        _ => tr("新線條的設定", "New line settings"),
+                    },
+                );
                 line_props(ui, "def_line", line_width, line_color);
             }
         }
@@ -1642,8 +1700,8 @@ fn draw_panel_ui(ui: &mut egui::Ui, st: &mut DrawState, fonts: &[DrawFont], icon
     ui.separator();
     ui.label(
         RichText::new(tr(
-            "• 文字：點圖片新增，輸入後按「確定新增」\n• 直線：在圖片上拖曳（按住 Shift 鎖定 45°）\n• 點物件可選取、拖曳移動，拖直線端點可調整\n• 右鍵拖曳平移圖片，Ctrl+滾輪縮放",
-            "• Text: click the image to add, type, then press \"Add\"\n• Line: drag on the image (hold Shift to snap to 45°)\n• Click an object to select it, drag to move; drag a line's ends to adjust\n• Right-drag to pan, Ctrl+wheel to zoom",
+            "• 文字：點圖片新增，輸入後按「確定新增」\n• 直線：在圖片上拖曳（按住 Shift 鎖定 45°）\n• 長方形 / 圓形：在圖片上拖曳出外框（按住 Shift 為正方形 / 正圓）\n• 點物件可選取、拖曳移動，拖端點 / 角落可調整\n• 右鍵拖曳平移圖片，Ctrl+滾輪縮放",
+            "• Text: click the image to add, type, then press \"Add\"\n• Line: drag on the image (hold Shift to snap to 45°)\n• Rectangle / ellipse: drag out its box (hold Shift for a square / circle)\n• Click an object to select it, drag to move; drag its ends / corners to adjust\n• Right-drag to pan, Ctrl+wheel to zoom",
         ))
         .weak(),
     );
@@ -1760,9 +1818,50 @@ fn snap45(from: Pos2, to: Pos2) -> Pos2 {
     from + Vec2::angled(a) * v.length()
 }
 
+/// 長方形 / 圓按住 Shift：外框鎖定為正方形
+fn snap_square(from: Pos2, to: Pos2) -> Pos2 {
+    let v = to - from;
+    let m = v.x.abs().max(v.y.abs());
+    from + vec2(m * v.x.signum(), m * v.y.signum())
+}
+
+/// 點到長方形邊框的距離
+fn dist_rect_border(p: Pos2, r: Rect) -> f32 {
+    let c = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    (0..4)
+        .map(|i| dist_seg(p, c[i], c[(i + 1) % 4]))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// 點到橢圓線的近似距離（正值在外、負值在內），中心 c、半徑 r
+fn ellipse_dist(p: Pos2, c: Pos2, r: Vec2) -> f32 {
+    let (rx, ry) = (r.x.max(0.5), r.y.max(0.5));
+    let (x, y) = (p.x - c.x, p.y - c.y);
+    let f = x * x / (rx * rx) + y * y / (ry * ry) - 1.0;
+    let gx = 2.0 * x / (rx * rx);
+    let gy = 2.0 * y / (ry * ry);
+    let g = (gx * gx + gy * gy).sqrt();
+    if g < 1e-6 {
+        return f * rx.min(ry);
+    }
+    f / g
+}
+
+/// 圖形在螢幕上離 p 多遠（點選用）
+fn stroke_dist(fig: Figure, p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    match fig {
+        Figure::Line => dist_seg(p, a, b),
+        Figure::Rect => dist_rect_border(p, Rect::from_two_pos(a, b)),
+        Figure::Ellipse => {
+            let r = Rect::from_two_pos(a, b);
+            ellipse_dist(p, r.center(), r.size() / 2.0).abs()
+        }
+    }
+}
+
 fn hit_test(st: &DrawState, xf: &Xf, p: Pos2) -> Option<(usize, Part)> {
     if let Some(i) = st.sel {
-        if let Some(Shape::Line { a, b, .. }) = st.objs.get(i) {
+        if let Some(Shape::Stroke { a, b, .. }) = st.objs.get(i) {
             if xf.to_scr(*a).distance(p) < 9.0 {
                 return Some((i, Part::A));
             }
@@ -1773,8 +1872,10 @@ fn hit_test(st: &DrawState, xf: &Xf, p: Pos2) -> Option<(usize, Part)> {
     }
     for i in (0..st.objs.len()).rev() {
         match &st.objs[i] {
-            Shape::Line { a, b, width, .. } => {
-                let d = dist_seg(p, xf.to_scr(*a), xf.to_scr(*b));
+            Shape::Stroke {
+                fig, a, b, width, ..
+            } => {
+                let d = stroke_dist(*fig, p, xf.to_scr(*a), xf.to_scr(*b));
                 if d <= (width * xf.s / 2.0).max(6.0) {
                     return Some((i, Part::Body));
                 }
@@ -1822,9 +1923,10 @@ fn draw_canvas(
                         Part::B => DrawDrag::EndB(i),
                     });
                 }
-                (None, None) if st.tool == Tool::Line && xf.rect.contains(o) => {
+                (None, None) if st.tool.figure().is_some() && xf.rect.contains(o) => {
                     let a = xf.to_img(o);
-                    st.objs.push(Shape::Line {
+                    st.objs.push(Shape::Stroke {
+                        fig: st.tool.figure().unwrap_or(Figure::Line),
                         a,
                         b: a,
                         width: st.line_width,
@@ -1847,13 +1949,22 @@ fn draw_canvas(
     if resp.dragged_by(PointerButton::Primary) {
         if let Some(p) = resp.interact_pointer_pos() {
             let ip = xf.to_img(p);
+            let constrain = |fig: Figure, from: Pos2, to: Pos2| {
+                if !shift {
+                    to
+                } else if fig == Figure::Line {
+                    snap45(from, to)
+                } else {
+                    snap_square(from, to)
+                }
+            };
             match &mut st.drag {
                 Some(DrawDrag::Move { idx, last }) => {
                     let d = ip - *last;
                     *last = ip;
                     match st.objs.get_mut(*idx) {
                         Some(Shape::Text { pos, .. }) => *pos += d,
-                        Some(Shape::Line { a, b, .. }) => {
+                        Some(Shape::Stroke { a, b, .. }) => {
                             *a += d;
                             *b += d;
                         }
@@ -1861,13 +1972,13 @@ fn draw_canvas(
                     }
                 }
                 Some(DrawDrag::EndA(i)) => {
-                    if let Some(Shape::Line { a, b, .. }) = st.objs.get_mut(*i) {
-                        *a = if shift { snap45(*b, ip) } else { ip };
+                    if let Some(Shape::Stroke { fig, a, b, .. }) = st.objs.get_mut(*i) {
+                        *a = constrain(*fig, *b, ip);
                     }
                 }
                 Some(DrawDrag::EndB(i)) => {
-                    if let Some(Shape::Line { a, b, .. }) = st.objs.get_mut(*i) {
-                        *b = if shift { snap45(*a, ip) } else { ip };
+                    if let Some(Shape::Stroke { fig, a, b, .. }) = st.objs.get_mut(*i) {
+                        *b = constrain(*fig, *a, ip);
                     }
                 }
                 None => {}
@@ -1877,11 +1988,16 @@ fn draw_canvas(
 
     if resp.drag_stopped() {
         st.drag = None;
-        // 直線拖曳放開就算新增完成；太短的線視為誤觸，刪除
+        // 圖形拖曳放開就算新增完成；太小的視為誤觸，刪除
         if let Some(i) = st.creating {
-            if let Some(Shape::Line { a, b, .. }) = st.objs.get(i) {
+            if let Some(Shape::Stroke { fig, a, b, .. }) = st.objs.get(i) {
                 st.creating = None;
-                if xf.to_scr(*a).distance(xf.to_scr(*b)) < 3.0 {
+                let (sa, sb) = (xf.to_scr(*a), xf.to_scr(*b));
+                let tiny = match fig {
+                    Figure::Line => sa.distance(sb) < 3.0,
+                    _ => (sa.x - sb.x).abs() < 3.0 || (sa.y - sb.y).abs() < 3.0,
+                };
+                if tiny {
                     st.objs.remove(i);
                     st.sel = None;
                     st.hit.clear();
@@ -1925,7 +2041,7 @@ fn draw_canvas(
             match st.tool {
                 Tool::Select => CursorIcon::Default,
                 Tool::Text => CursorIcon::Text,
-                Tool::Line => CursorIcon::Crosshair,
+                Tool::Line | Tool::Rect | Tool::Ellipse => CursorIcon::Crosshair,
             }
         };
         ui.ctx().set_cursor_icon(icon);
@@ -1957,13 +2073,31 @@ fn draw_canvas(
                 );
                 st.hit[i] = Rect::from_min_size(r.min, r.size().max(vec2(fsize * 0.6, fsize)));
             }
-            Shape::Line { a, b, width, color } => {
+            Shape::Stroke {
+                fig,
+                a,
+                b,
+                width,
+                color,
+            } => {
                 let (a, b) = (xf.to_scr(*a), xf.to_scr(*b));
                 let w = (width * xf.s).max(1.0);
-                painter.line_segment([a, b], Stroke::new(w, *color));
-                painter.circle_filled(a, w / 2.0, *color);
-                painter.circle_filled(b, w / 2.0, *color);
-                st.hit[i] = Rect::from_two_pos(a, b).expand(w / 2.0);
+                let stroke = Stroke::new(w, *color);
+                let r = Rect::from_two_pos(a, b);
+                match fig {
+                    Figure::Line => {
+                        painter.line_segment([a, b], stroke);
+                        painter.circle_filled(a, w / 2.0, *color);
+                        painter.circle_filled(b, w / 2.0, *color);
+                    }
+                    Figure::Rect => {
+                        painter.rect_stroke(r, 0.0, stroke);
+                    }
+                    Figure::Ellipse => {
+                        painter.add(egui::Shape::ellipse_stroke(r.center(), r.size() / 2.0, stroke));
+                    }
+                }
+                st.hit[i] = r.expand(w / 2.0);
             }
         }
     }
@@ -1976,8 +2110,16 @@ fn draw_canvas(
                     painter.rect_stroke(r.expand(4.0), 2.0, Stroke::new(1.5_f32, ACCENT));
                 }
             }
-            Some(Shape::Line { a, b, .. }) => {
-                for p in [xf.to_scr(*a), xf.to_scr(*b)] {
+            Some(Shape::Stroke { fig, a, b, .. }) => {
+                let (a, b) = (xf.to_scr(*a), xf.to_scr(*b));
+                if *fig == Figure::Ellipse {
+                    painter.rect_stroke(
+                        Rect::from_two_pos(a, b),
+                        0.0,
+                        Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+                    );
+                }
+                for p in [a, b] {
                     let r = Rect::from_center_size(p, vec2(10.0, 10.0));
                     painter.rect_filled(r, 1.0, Color32::WHITE);
                     painter.rect_stroke(r, 1.0, Stroke::new(1.5_f32, ACCENT));
@@ -1988,20 +2130,77 @@ fn draw_canvas(
     }
 }
 
+/// 逐點計算覆蓋率後混色（只跑外框 bbox 範圍內的像素）
+fn raster_by(img: &mut RgbaImage, bbox: Rect, color: [u8; 4], cov: impl Fn(Pos2) -> f32) {
+    let x0 = (bbox.min.x - 1.0).floor().max(0.0) as i64;
+    let y0 = (bbox.min.y - 1.0).floor().max(0.0) as i64;
+    let x1 = ((bbox.max.x + 1.0).ceil() as i64).min(img.width() as i64);
+    let y1 = ((bbox.max.y + 1.0).ceil() as i64).min(img.height() as i64);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let c = cov(Pos2::new(x as f32 + 0.5, y as f32 + 0.5));
+            if c > 0.0 {
+                blend_pixel(img, x, y, color, c.min(1.0));
+            }
+        }
+    }
+}
+
 /// 抗鋸齒、圓頭的粗線
 fn raster_line(img: &mut RgbaImage, a: Pos2, b: Pos2, width: f32, color: [u8; 4]) {
     let r = width / 2.0;
-    let x0 = (a.x.min(b.x) - r - 1.0).floor().max(0.0) as i64;
-    let y0 = (a.y.min(b.y) - r - 1.0).floor().max(0.0) as i64;
-    let x1 = ((a.x.max(b.x) + r + 1.0).ceil() as i64).min(img.width() as i64);
-    let y1 = ((a.y.max(b.y) + r + 1.0).ceil() as i64).min(img.height() as i64);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
-            let cov = (r - dist_seg(p, a, b) + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(img, x, y, color, cov);
-            }
+    let bbox = Rect::from_two_pos(a, b).expand(r);
+    raster_by(img, bbox, color, |p| (r - dist_seg(p, a, b) + 0.5).clamp(0.0, 1.0));
+}
+
+/// 抗鋸齒的空心長方形（線條置中在外框上，直角轉角）
+fn raster_rect(img: &mut RgbaImage, a: Pos2, b: Pos2, width: f32, color: [u8; 4]) {
+    let r = width / 2.0;
+    let rect = Rect::from_two_pos(a, b);
+    let c = rect.center();
+    let h = rect.size() / 2.0;
+    // 以「切比雪夫」距離計算，轉角保持直角
+    let sd = |p: Pos2, hx: f32, hy: f32| ((p.x - c.x).abs() - hx).max((p.y - c.y).abs() - hy);
+    raster_by(img, rect.expand(r), color, |p| {
+        let outer = (0.5 - sd(p, h.x + r, h.y + r)).clamp(0.0, 1.0);
+        let inner = if h.x - r <= 0.0 || h.y - r <= 0.0 {
+            1.0
+        } else {
+            (0.5 + sd(p, h.x - r, h.y - r)).clamp(0.0, 1.0)
+        };
+        outer * inner
+    });
+}
+
+/// 抗鋸齒的空心橢圓（線條置中在橢圓上）
+fn raster_ellipse(img: &mut RgbaImage, a: Pos2, b: Pos2, width: f32, color: [u8; 4]) {
+    let r = width / 2.0;
+    let rect = Rect::from_two_pos(a, b);
+    let (c, radius) = (rect.center(), rect.size() / 2.0);
+    raster_by(img, rect.expand(r), color, |p| {
+        (r - ellipse_dist(p, c, radius).abs() + 0.5).clamp(0.0, 1.0)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_shapes_preview() {
+        let mut img = RgbaImage::from_pixel(400, 300, image::Rgba([255, 255, 255, 255]));
+        let red = [220, 30, 30, 255];
+        raster_rect(&mut img, Pos2::new(20.0, 20.0), Pos2::new(180.0, 140.0), 8.0, red);
+        raster_ellipse(&mut img, Pos2::new(210.0, 20.0), Pos2::new(380.0, 140.0), 8.0, [30, 90, 220, 255]);
+        raster_ellipse(&mut img, Pos2::new(40.0, 170.0), Pos2::new(160.0, 290.0), 3.0, [0, 0, 0, 255]);
+        raster_rect(&mut img, Pos2::new(380.0, 290.0), Pos2::new(220.0, 170.0), 20.0, [0, 160, 0, 128]);
+        // 外框上一定有顏色、中心一定是白色
+        assert_ne!(img.get_pixel(20, 80)[1], 255);
+        assert_eq!(img.get_pixel(100, 80)[1], 255);
+        assert_ne!(img.get_pixel(295, 20)[1], 255);
+        assert_eq!(img.get_pixel(295, 80)[1], 255);
+        if let Ok(dir) = std::env::var("RASTER_PREVIEW_DIR") {
+            img.save(std::path::Path::new(&dir).join("raster.png")).unwrap();
         }
     }
 }
